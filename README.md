@@ -25,7 +25,7 @@ shop-analytics/
 
 ---
 
-## Luồng hoạt động
+## Luồng hoạt động runtime
 
 ```
 Browser → ALB → EC2 (Docker container, ASG)
@@ -34,71 +34,243 @@ Browser → ALB → EC2 (Docker container, ASG)
                                           ↓ write-back to cache
 ```
 
-- Request 1 (cache MISS) → query RDS → lưu vào Valkey → trả về  
-- Request 2+ (cache HIT) → đọc thẳng từ Valkey (~1 ms)  
+- Request 1 (cache MISS) → query RDS → lưu vào Valkey → trả về
+- Request 2+ (cache HIT) → đọc thẳng từ Valkey (~1 ms)
 - TTL hết hoặc bấm **Flush Cache** → cycle lặp lại
 
 ---
 
-## Workflow: Build → Push → Deploy
+## Lần đầu deploy (setup một lần)
 
-### Bước 1 — Build & test local
+### 1. Secrets Manager
 
-```bash
-# Build image
-docker build -t your-dockerhub-username/shop-analytics:latest .
-
-# Test với compose (app + Redis, kết nối MySQL local)
-# Điền DB_PASSWORD vào docker-compose.yml trước
-docker compose up --build
-# Mở http://localhost:5000
-```
-
-### Bước 2 — Push lên Docker Hub
-
-```bash
-docker login
-docker push your-dockerhub-username/shop-analytics:latest
-```
-
-### Bước 3 — Chuẩn bị AWS
-
-**3a. Tạo Secrets Manager secret** (chạy 1 lần):
 ```bash
 chmod +x secrets_manager_setup.sh
-./secrets_manager_setup.sh   # điền DB_HOST, DB_USER, DB_PASS thật vào trước
+# Điền DB_HOST, DB_USER, DB_PASS thật vào file trước khi chạy
+./secrets_manager_setup.sh
 ```
 
-**3b. IAM Role cho EC2** — cần 2 policy:
+### 2. IAM Role cho EC2
+
+Tạo IAM Role, attach 2 policy sau rồi gán vào Instance Profile:
+
 ```json
 {
-  "Action": ["secretsmanager:GetSecretValue"],
-  "Resource": "arn:aws:secretsmanager:<region>:*:secret:rds/mysql/credentials-*"
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["secretsmanager:GetSecretValue"],
+    "Resource": "arn:aws:secretsmanager:<region>:*:secret:rds/mysql/credentials-*"
+  }]
 }
 ```
 
-**3c. Security Groups:**
-| Resource | Inbound |
-|---|---|
-| EC2 | TCP 5000 from ALB SG |
-| RDS | TCP 3306 from EC2 SG |
-| ElastiCache | TCP 6379 from EC2 SG |
+### 3. Security Groups
 
-### Bước 4 — Launch Template
+| Resource     | Inbound rule               |
+|--------------|----------------------------|
+| EC2           | TCP 5000 from ALB SG       |
+| RDS           | TCP 3306 from EC2 SG       |
+| ElastiCache   | TCP 6379 from EC2 SG       |
 
-- AMI: **Amazon Linux 2023**
-- Instance Profile: role tạo ở bước 3b
-- User Data: dán nội dung `user_data.sh` (sửa 3 biến ở đầu file)
+### 4. ALB Health Check
 
-### Bước 5 — ALB Health Check
-
-- Path: `/health`
-- Port: `5000`
-- Protocol: HTTP
+- Path: `/health` · Port: `5000` · Protocol: HTTP
 
 ---
 
-## Biến môi trường (truyền qua `docker run -e` hoặc `--env-file`)
+## Workflow deploy code mới — No-AMI-Bake Pattern
+
+AMI base **cố định** — chỉ chứa OS + Docker, không bao giờ bake lại.  
+Mỗi lần update code: push image mới → sửa tag trong Launch Template → Instance Refresh.  
+EC2 mới spin lên sẽ tự `docker pull` image mới qua User Data.
+
+```
+Local code change
+      │
+      ▼
+[1] docker build + push → Docker Hub (tag mới)
+      │
+      ▼
+[2] Update Launch Template → version mới (chỉ đổi image tag trong User Data)
+      │
+      ▼
+[3] Instance Refresh → ASG thay instances cũ bằng mới
+      │
+      ▼
+EC2 mới boot → User Data chạy → docker pull image mới → container up
+```
+
+---
+
+### Bước 1 — Local: build & push image
+
+```bash
+# Dùng tag version cụ thể để dễ rollback
+docker build -t <dockerhub-username>/shop-analytics:v1.3 .
+docker tag  <dockerhub-username>/shop-analytics:v1.3 \
+            <dockerhub-username>/shop-analytics:latest
+
+docker login
+docker push <dockerhub-username>/shop-analytics:v1.3
+docker push <dockerhub-username>/shop-analytics:latest
+```
+
+---
+
+### Bước 2 — Update Launch Template (chỉ đổi image tag)
+
+Trong `user_data.sh`, dòng duy nhất cần thay đổi mỗi lần deploy:
+
+```bash
+DOCKER_IMAGE="your-dockerhub-username/shop-analytics:v1.3"  # ← đổi tag
+```
+
+Sau đó tạo Launch Template version mới với User Data đã cập nhật.
+
+#### Cách A — AWS Console
+
+1. EC2 Console → **Launch Templates** → chọn template của ASG
+2. **Actions → Modify template (Create new version)**
+3. Kéo xuống **Advanced details → User data**
+4. Sửa dòng `DOCKER_IMAGE=` → tag mới
+5. **Create template version** → ghi lại version number
+
+#### Cách B — AWS CLI (tự động hoá hoàn toàn)
+
+```bash
+LAUNCH_TEMPLATE_NAME="shop-analytics-lt"
+NEW_TAG="v1.3"
+DOCKER_USER="your-dockerhub-username"
+
+# Lấy User Data hiện tại (base64 encoded)
+CURRENT_USERDATA=$(aws ec2 describe-launch-template-versions \
+  --launch-template-name "$LAUNCH_TEMPLATE_NAME" \
+  --versions '$Latest' \
+  --query "LaunchTemplateVersions[0].LaunchTemplateData.UserData" \
+  --output text)
+
+# Decode → thay tag → encode lại
+NEW_USERDATA=$(echo "$CURRENT_USERDATA" | base64 -d \
+  | sed "s|$DOCKER_USER/shop-analytics:[^ ]*|$DOCKER_USER/shop-analytics:$NEW_TAG|g" \
+  | base64 -w 0)
+
+# Tạo Launch Template version mới
+NEW_VERSION=$(aws ec2 create-launch-template-version \
+  --launch-template-name "$LAUNCH_TEMPLATE_NAME" \
+  --source-version '$Latest' \
+  --launch-template-data "{\"UserData\":\"$NEW_USERDATA\"}" \
+  --query "LaunchTemplateVersion.VersionNumber" \
+  --output text)
+
+echo "Launch Template version mới: $NEW_VERSION"
+
+# Set làm default
+aws ec2 modify-launch-template \
+  --launch-template-name "$LAUNCH_TEMPLATE_NAME" \
+  --default-version "$NEW_VERSION"
+```
+
+---
+
+### Bước 3 — Instance Refresh
+
+Instance Refresh thay thế instances cũ lần lượt — không có downtime nếu ASG có ít nhất 2 instances.
+
+#### Cách A — AWS Console
+
+1. EC2 Console → **Auto Scaling Groups** → chọn ASG
+2. Tab **Instance refresh** → **Start instance refresh**
+3. **Min healthy percentage**: `50` · **Instance warmup**: `60`s
+4. **Start**
+
+#### Cách B — AWS CLI
+
+```bash
+ASG_NAME="shop-analytics-asg"
+
+aws autoscaling start-instance-refresh \
+  --auto-scaling-group-name "$ASG_NAME" \
+  --preferences '{"MinHealthyPercentage": 50, "InstanceWarmup": 60}'
+
+# Theo dõi tiến trình
+watch -n 10 "aws autoscaling describe-instance-refreshes \
+  --auto-scaling-group-name $ASG_NAME \
+  --query 'InstanceRefreshes[0].{Status:Status,Progress:PercentageComplete}' \
+  --output table"
+```
+
+---
+
+### Rollback
+
+Vì mỗi deploy tạo một Launch Template version mới, rollback chỉ cần quay lại version cũ:
+
+```bash
+# Xem danh sách versions
+aws ec2 describe-launch-template-versions \
+  --launch-template-name "shop-analytics-lt" \
+  --query "LaunchTemplateVersions[].{Ver:VersionNumber,Tag:LaunchTemplateData.UserData}" \
+  --output table
+
+# Set về version cũ (vd: version 3)
+aws ec2 modify-launch-template \
+  --launch-template-name "shop-analytics-lt" \
+  --default-version 3
+
+# Trigger refresh
+aws autoscaling start-instance-refresh \
+  --auto-scaling-group-name "shop-analytics-asg" \
+  --preferences '{"MinHealthyPercentage": 50, "InstanceWarmup": 60}'
+```
+
+---
+
+### Tóm tắt — mỗi lần có code change (3 bước)
+
+```bash
+# ── Bước 1: Local ─────────────────────────────────────────────────────────────
+docker build -t <user>/shop-analytics:vX.X .
+docker push <user>/shop-analytics:vX.X
+
+# ── Bước 2: Update Launch Template (thay tag trong User Data) ─────────────────
+NEW_TAG="vX.X"
+CURRENT=$(aws ec2 describe-launch-template-versions \
+  --launch-template-name shop-analytics-lt --versions '$Latest' \
+  --query "LaunchTemplateVersions[0].LaunchTemplateData.UserData" --output text)
+
+NEW_UD=$(echo "$CURRENT" | base64 -d \
+  | sed "s|shop-analytics:[^ ]*|shop-analytics:$NEW_TAG|g" \
+  | base64 -w 0)
+
+VER=$(aws ec2 create-launch-template-version \
+  --launch-template-name shop-analytics-lt \
+  --source-version '$Latest' \
+  --launch-template-data "{\"UserData\":\"$NEW_UD\"}" \
+  --query "LaunchTemplateVersion.VersionNumber" --output text)
+
+aws ec2 modify-launch-template \
+  --launch-template-name shop-analytics-lt --default-version "$VER"
+
+# ── Bước 3: Instance Refresh ──────────────────────────────────────────────────
+aws autoscaling start-instance-refresh \
+  --auto-scaling-group-name shop-analytics-asg \
+  --preferences '{"MinHealthyPercentage":50,"InstanceWarmup":60}'
+```
+
+---
+
+## Test local với Docker Compose
+
+```bash
+# Điền DB_PASSWORD vào docker-compose.yml
+docker compose up --build
+# → http://localhost:5000
+```
+
+---
+
+## Biến môi trường
 
 | Biến | Mô tả | Mặc định |
 |------|-------|---------|
@@ -117,150 +289,60 @@ chmod +x secrets_manager_setup.sh
 | `REDIS_SSL` | Bật TLS (dùng khi kết nối ElastiCache AWS) | `false` |
 | `CACHE_TTL` | Thời gian cache tồn tại (giây) | `300` |
 
+---
 
+## Các kiểu deploy — so sánh nhanh
 
-## Basic CI/CD 
-```
-vậy update version mới của code thì luôn phải tạo AMI mới à
+| | Immutable (bake AMI mỗi lần) | **Mutable — No-AMI-bake** ✓ | Hybrid (Docker image + AMI base) |
+|---|---|---|---|
+| Rollback | Cực dễ — đổi LT version | Dễ — đổi image tag | Dễ — đổi image tag |
+| Tốc độ deploy | Chậm (build AMI 2-5 phút) | **Nhanh nhất** | Trung bình |
+| Consistency | 100% giống nhau | Cao (same image) | Cao |
+| Cần Golden EC2 | Có | **Không** | Có |
+| Phù hợp | Production nghiêm túc | **Lab này** ✓ | Production trung bình |
 
-Không bắt buộc. Không phải lúc nào update code cũng phải tạo AMI mới — tuỳ kiến trúc bạn chọn.
+> Lab này dùng **Mutable — No-AMI-bake**: AMI base cố định chứa Docker,  
+> mỗi lần update code chỉ đổi image tag trong Launch Template → Instance Refresh.
 
-Có 3 mô hình phổ biến:
+---
 
-1. Immutable (chuẩn production AWS) → CÓ AMI mới (hoặc image mới)
+## SQL Queries tham khảo
 
-Mỗi lần deploy:
-
-Build code
-Bake vào AMI (hoặc Docker image)
-Update Launch Template version
-Instance Refresh
-Code change → AMI v2 → Launch Template v2 → ASG refresh
-Khi nào dùng:
-System production nghiêm túc
-Cần rollback nhanh
-Cần môi trường giống nhau 100%
-Security compliance
-Ưu:
-Không drift config
-Deploy rất ổn định
-Rollback cực dễ (chỉ quay LT version)
-Nhược:
-Build AMI mất thời gian
-Pipeline phức tạp hơn
-
-👉 Đây là kiểu của Netflix / AWS best practice
-
-2. Mutable (phổ biến cho startup / nhỏ) → KHÔNG cần AMI mới
-
-EC2 boot từ AMI base (OS + runtime), rồi:
-
-UserData:
-git pull origin main
-npm install
-pm2 restart
-
-Hoặc Docker:
-
-docker pull app:latest
-docker restart
-
-Sau đó bạn chỉ cần:
-
-aws autoscaling start-instance-refresh
-Khi nào dùng:
-App đơn giản
-Deploy nhanh
-Không cần strict immutability
-Ưu:
-Rất nhanh
-Pipeline đơn giản
-Không cần build AMI mỗi lần
-Nhược:
-Có “drift” giữa instances
-Khó rollback chính xác version code
-Debug production khó hơn
-3. Hybrid (khuyến nghị thực tế nhất)
-
-👉 Đây là cách nhiều team dùng nhất:
-
-AMI chỉ chứa:
-OS hardened
-Docker
-CloudWatch agent
-runtime dependencies
-Code thì:
-nằm trong Docker image (ECR)
-
-Flow:
-
-GitHub push
-   ↓
-Build Docker image
-   ↓
-Push ECR (tag version)
-   ↓
-Update Launch Template (chỉ đổi tag image)
-   ↓
-Instance Refresh
-
-👉 Không cần build AMI mỗi lần
-```
- 
-
-
-## Query SQL
-```
--- Top 5 customer with the highest number of orders
-SELECT concat(c.first_name, " ", c.last_name) as fullname, count(o.customer_id) as total_orders
+```sql
+-- Top 5 customers với nhiều orders nhất
+SELECT CONCAT(c.first_name, ' ', c.last_name) AS fullname,
+       COUNT(o.customer_id) AS total_orders
 FROM shopdb.customers c
-left join shopdb.orders o
-on c.customer_id = o.customer_id
-group by o.customer_id, c.first_name, c.last_name 
-order by total_orders desc
-limit 5;
+LEFT JOIN shopdb.orders o ON c.customer_id = o.customer_id
+GROUP BY o.customer_id, c.first_name, c.last_name
+ORDER BY total_orders DESC
+LIMIT 5;
 
-
--- Top 5 customer with the highest spending
-SELECT concat(c.first_name, " ", c.last_name) as fullname, sum(o.total_amount) as total_spending
+-- Top 5 customers chi tiêu nhiều nhất
+SELECT CONCAT(c.first_name, ' ', c.last_name) AS fullname,
+       SUM(o.total_amount) AS total_spending
 FROM shopdb.customers c
-left join shopdb.orders o
-on c.customer_id = o.customer_id
+LEFT JOIN shopdb.orders o ON c.customer_id = o.customer_id
 GROUP BY c.customer_id, c.first_name, c.last_name
-order by total_spending desc
-limit 5;
+ORDER BY total_spending DESC
+LIMIT 5;
 
+-- Top 5 sản phẩm được order nhiều nhất
+SELECT p.name, SUM(o.quantity) AS sold_quantity
+FROM shopdb.orders o
+JOIN shopdb.products p ON o.product_id = p.product_id
+GROUP BY p.product_id
+ORDER BY sold_quantity DESC
+LIMIT 5;
 
--- Top 5 the most ordered products
-SELECT p.`name` , sum(o.quantity) as sold_quantity
-from shopdb.orders o, shopdb.products p
-where o.product_id = p.product_id
-group by p.product_id
-order by sold_quantity desc
-limit 5;
-
-
--- Top 5 products generated the highest revenue 
--- total_amount là tổng tiền của cả đơn hàng =>>>> query nay` co the sai 
-SELECT p.`name`, sum(o.quantity) as sold_quantity, sum(o.total_amount) as revenue
-from shopdb.orders o, shopdb.products p
-where o.product_id = p.product_id
-group by p.product_id
-order by revenue desc
-limit 5;
-
--- Query này đúng nhưng để kiểm tra thử tại sao top 5 sản phẩm được mua nhiều nhất nhưng không đem về lời nhuận nhiều nhất thì dùng query dưới
-SELECT p.`name` , sum(o.quantity) as sold_quantity, p.price, SUM(o.quantity) * p.price AS revenue
-from shopdb.orders o, shopdb.products p
-where o.product_id = p.product_id
-group by p.product_id
-order by revenue desc
-limit 5;
-
-SELECT p.`name` , sum(o.quantity) as sold_quantity, p.price, SUM(o.quantity) * p.price AS revenue
-from shopdb.orders o, shopdb.products p
-where o.product_id = p.product_id
-group by p.product_id
-order by sold_quantity desc
-limit 5;
+-- Top 5 sản phẩm doanh thu cao nhất (dùng quantity * price để chính xác)
+SELECT p.name,
+       SUM(o.quantity)               AS sold_quantity,
+       p.price,
+       SUM(o.quantity) * p.price     AS revenue
+FROM shopdb.orders o
+JOIN shopdb.products p ON o.product_id = p.product_id
+GROUP BY p.product_id, p.price
+ORDER BY revenue DESC
+LIMIT 5;
 ```
