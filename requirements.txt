@@ -1,0 +1,6 @@
+flask==3.0.3
+pymysql==1.1.1
+boto3==1.34.144
+gunicorn==22.0.0
+python-dotenv==1.0.1
+redis==5.0.8
