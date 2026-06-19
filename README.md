@@ -60,7 +60,7 @@ Tạo IAM Role, attach 2 policy sau rồi gán vào Instance Profile:
   "Statement": [{
     "Effect": "Allow",
     "Action": ["secretsmanager:GetSecretValue"],
-    "Resource": "arn:aws:secretsmanager:<region>:*:secret:rds/mysql/credentials-*"
+    "Resource": "arn:aws:secretsmanager:<region>:*:secret:lab4/rds/mysql/credentials-*"
   }]
 }
 ```
@@ -230,8 +230,8 @@ aws autoscaling start-instance-refresh \
 
 ```bash
 # ── Bước 1: Local ─────────────────────────────────────────────────────────────
-docker build -t <user>/shop-analytics:vX.X .
-docker push <user>/shop-analytics:vX.X
+docker build -t <user>/shopdb:vX.X .
+docker push <user>/shopdb:vX.X
 
 # ── Bước 2: Update Launch Template (thay tag trong User Data) ─────────────────
 NEW_TAG="vX.X"

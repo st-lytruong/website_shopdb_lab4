@@ -12,14 +12,14 @@
 set -euxo pipefail
 
 # ══ Đổi dòng này mỗi khi deploy version mới ══════════════════════════════════
-DOCKER_IMAGE="your-dockerhub-username/shop-analytics:latest"
+DOCKER_IMAGE="lytruongst/shopdb:v1.0"
 # Nên dùng tag cụ thể để dễ rollback, vd: shop-analytics:v1.3
 # ═════════════════════════════════════════════════════════════════════════════
 
 # ── Cấu hình AWS (không đổi thường xuyên) ────────────────────────────────────
-SECRET_NAME="rds/mysql/credentials"
-AWS_REGION="us-east-1"
-REDIS_HOST="your-elasticache-endpoint.cache.amazonaws.com"
+SECRET_NAME="lab4/rds/mysql/credentials"
+AWS_REGION="ap-southeast-1"
+REDIS_HOST="http://shopdb-cache-d0ywwf.serverless.apse1.cache.amazonaws.com:6379"
 REDIS_PORT="6379"
 REDIS_SSL="true"
 CACHE_TTL="300"
@@ -37,12 +37,12 @@ fi
 docker pull "$DOCKER_IMAGE"
 
 # ── 3. Dừng & xóa container cũ nếu có ────────────────────────────────────────
-docker stop shop-analytics 2>/dev/null || true
-docker rm   shop-analytics 2>/dev/null || true
+docker stop shopdb 2>/dev/null || true
+docker rm   shopdb 2>/dev/null || true
 
 # ── 4. Chạy container ─────────────────────────────────────────────────────────
 docker run -d \
-  --name shop-analytics \
+  --name shopdb \
   --restart always \
   -p 5000:5000 \
   -e SECRET_NAME="$SECRET_NAME" \
@@ -54,4 +54,4 @@ docker run -d \
   -e CACHE_TTL="$CACHE_TTL" \
   "$DOCKER_IMAGE"
 
-echo "✅ shop-analytics started — image: $DOCKER_IMAGE"
+echo "shopdb started — image: $DOCKER_IMAGE"

@@ -5,7 +5,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 REGION="us-east-1"
-SECRET_NAME="rds/mysql/credentials"
+SECRET_NAME="lab4/rds/mysql/credentials"
 
 # ── Replace these values with your actual RDS endpoint and credentials ────────
 DB_HOST="your-rds-endpoint.rds.amazonaws.com"
