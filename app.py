@@ -1,5 +1,6 @@
 import json
 import time
+import decimal
 import socket
 import urllib.request
 import redis
@@ -17,6 +18,24 @@ except ImportError:
     pass
 
 app = Flask(__name__)
+
+
+# ─── JSON serialization ───────────────────────────────────────────────────────
+
+class _Encoder(json.JSONEncoder):
+    """Handle types that standard json cannot serialize."""
+    def default(self, obj):
+        if isinstance(obj, decimal.Decimal):
+            return float(obj)
+        return super().default(obj)
+
+
+def _dumps(obj):
+    return json.dumps(obj, cls=_Encoder)
+
+
+def _loads(s):
+    return json.loads(s)
 
 # ─── Server identity ─────────────────────────────────────────────────────────
 
@@ -189,7 +208,7 @@ def cached_query(cache_key, sql):
             raw = r.get(cache_key)
             elapsed = time.perf_counter() - t0
             if raw is not None:
-                return json.loads(raw), "cache", round(elapsed, 4)
+                return _loads(raw), "cache", round(elapsed, 4)
         except redis.RedisError:
             pass   # cache unavailable → fall through to RDS
 
@@ -201,7 +220,7 @@ def cached_query(cache_key, sql):
     # Store in cache (best-effort)
     if r is not None:
         try:
-            r.setex(cache_key, CACHE_TTL, json.dumps(rows))
+            r.setex(cache_key, CACHE_TTL, _dumps(rows))
         except redis.RedisError:
             pass
 
