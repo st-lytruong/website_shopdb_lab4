@@ -1,5 +1,7 @@
 import json
 import time
+import socket
+import urllib.request
 import redis
 import boto3
 import pymysql
@@ -16,7 +18,62 @@ except ImportError:
 
 app = Flask(__name__)
 
-# ─── Secrets Manager ──────────────────────────────────────────────────────────
+# ─── Server identity ─────────────────────────────────────────────────────────
+
+def _imds_get(path, timeout=0.5):
+    """Fetch a value from EC2 Instance Metadata Service v2 (IMDSv2)."""
+    base = "http://169.254.169.254/latest"
+    try:
+        # Step 1 — get token
+        token_req = urllib.request.Request(
+            f"{base}/api/token",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": "10"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(token_req, timeout=timeout) as r:
+            token = r.read().decode()
+
+        # Step 2 — use token to fetch metadata
+        meta_req = urllib.request.Request(
+            f"{base}/meta-data/{path}",
+            headers={"X-aws-ec2-metadata-token": token},
+        )
+        with urllib.request.urlopen(meta_req, timeout=timeout) as r:
+            return r.read().decode()
+    except Exception:
+        return None
+
+
+def get_server_info():
+    """
+    Return a dict with server identity info.
+    On EC2 → reads from IMDS.
+    Local  → falls back to socket hostname / local IP.
+    """
+    private_ip  = _imds_get("local-ipv4")
+    instance_id = _imds_get("instance-id")
+    az          = _imds_get("placement/availability-zone")
+
+    # Fallback for local dev
+    if private_ip is None:
+        try:
+            private_ip = socket.gethostbyname(socket.gethostname())
+        except Exception:
+            private_ip = "127.0.0.1"
+
+    return {
+        "private_ip":  private_ip  or "N/A",
+        "instance_id": instance_id or "local",
+        "az":          az          or "N/A",
+        "hostname":    socket.gethostname(),
+    }
+
+
+# Cache server info at startup — it never changes during instance lifetime
+_SERVER_INFO = get_server_info()
+
+
+
 
 def get_secret():
     """
@@ -46,11 +103,28 @@ def get_secret():
 
 def get_connection():
     secret = get_secret()
+
+    # AWS Console "Credentials for Amazon RDS" lưu với các keys:
+    #   username, password, engine, host, port, dbInstanceIdentifier
+    # "dbInstanceIdentifier" ở đây chính là tên database cần kết nối.
+    database = (
+        secret.get("dbInstanceIdentifier")
+        or secret.get("dbname")
+        or secret.get("dbName")
+        or secret.get("db_name")
+        or secret.get("database")
+    )
+    if not database:
+        raise RuntimeError(
+            f"Cannot find database name in secret. "
+            f"Keys available: {list(secret.keys())}"
+        )
+
     return pymysql.connect(
         host=secret["host"],
         user=secret["username"],
         password=secret["password"],
-        database=secret["dbname"],
+        database=database,
         port=int(secret.get("port", 3306)),
         cursorclass=pymysql.cursors.DictCursor,
         connect_timeout=5,
@@ -225,6 +299,7 @@ def index():
         meta=meta,
         page_elapsed=page_elapsed,
         cache_ttl=CACHE_TTL,
+        server=_SERVER_INFO,
         error=error,
     )
 
@@ -247,7 +322,7 @@ def flush_cache():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok"}), 200
+    return jsonify({"status": "ok", "server": _SERVER_INFO}), 200
 
 
 if __name__ == "__main__":

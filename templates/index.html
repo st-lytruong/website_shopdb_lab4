@@ -12,6 +12,20 @@
     <div class="header-inner">
       <div class="logo">📊 Shop Analytics</div>
       <div class="header-right">
+        <!-- Server identity — thay đổi mỗi lần ALB route sang EC2 khác -->
+        <div class="server-info">
+          <span class="server-dot"></span>
+          <span class="server-ip">{{ server.private_ip }}</span>
+          {% if server.instance_id != "local" %}
+          <span class="server-sep">·</span>
+          <span class="server-id">{{ server.instance_id }}</span>
+          <span class="server-sep">·</span>
+          <span class="server-az">{{ server.az }}</span>
+          {% else %}
+          <span class="server-sep">·</span>
+          <span class="server-id">{{ server.hostname }}</span>
+          {% endif %}
+        </div>
         <div class="subtitle">EC2 Auto Scaling · RDS MySQL · ElastiCache Valkey</div>
         <!-- Page render time -->
         <div class="page-timing">
@@ -208,6 +222,8 @@
     <p>
       AWS Lab · EC2 Auto Scaling + RDS MySQL + ElastiCache Valkey
       · Cache TTL: <strong>{{ cache_ttl }}s</strong>
+      · Served by <strong>{{ server.private_ip }}</strong>
+      {% if server.instance_id != "local" %}· <strong>{{ server.instance_id }}</strong>{% endif %}
     </p>
   </footer>
 

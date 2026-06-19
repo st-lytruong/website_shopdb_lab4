@@ -19,7 +19,8 @@ DOCKER_IMAGE="lytruongst/shopdb:v1.0"
 # ── Cấu hình AWS (không đổi thường xuyên) ────────────────────────────────────
 SECRET_NAME="lab4/rds/mysql/credentials"
 AWS_REGION="ap-southeast-1"
-REDIS_HOST="http://shopdb-cache-d0ywwf.serverless.apse1.cache.amazonaws.com:6379"
+DB_NAME="shopdb"           # fallback nếu secret không có key "dbname"
+REDIS_HOST="shopdb-cache-d0ywwf.serverless.apse1.cache.amazonaws.com"
 REDIS_PORT="6379"
 REDIS_SSL="true"
 CACHE_TTL="300"
@@ -47,6 +48,7 @@ docker run -d \
   -p 5000:5000 \
   -e SECRET_NAME="$SECRET_NAME" \
   -e AWS_REGION="$AWS_REGION" \
+  -e DB_NAME="$DB_NAME" \
   -e CACHE_ENABLED="true" \
   -e REDIS_HOST="$REDIS_HOST" \
   -e REDIS_PORT="$REDIS_PORT" \

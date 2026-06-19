@@ -65,7 +65,41 @@ header {
 
 .page-timing strong { color: #63b3ed; }
 
-/* ── Flush cache button ───────────────────────────────────────────────────── */
+/* ── Server identity pill ─────────────────────────────────────────────────── */
+.server-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-family: 'Courier New', monospace;
+  background: rgba(154, 230, 180, 0.08);
+  border: 1px solid rgba(154, 230, 180, 0.25);
+  color: #9ae6b4;
+  padding: 4px 12px;
+  border-radius: 20px;
+  white-space: nowrap;
+}
+
+.server-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #68d391;
+  flex-shrink: 0;
+  animation: pulse-dot 2s ease-in-out infinite;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%       { opacity: 0.5; transform: scale(0.8); }
+}
+
+.server-ip   { font-weight: 700; color: #68d391; letter-spacing: 0.02em; }
+.server-sep  { color: #4a5568; }
+.server-id   { color: #9ae6b4; font-size: 0.72rem; }
+.server-az   { color: #9ae6b4; font-size: 0.72rem; }
+
+
 .btn-flush {
   font-size: 0.78rem;
   font-family: inherit;
