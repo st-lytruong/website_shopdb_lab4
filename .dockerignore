@@ -1,0 +1,24 @@
+# Không đưa vào image
+.env
+.env.*
+.git/
+.gitignore
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Dev / CI artifacts
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+
+# Docs & scripts không cần trong container
+README.md
+docker-compose.yml
+user_data.sh
+secrets_manager_setup.sh

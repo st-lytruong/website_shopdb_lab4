@@ -1,0 +1,56 @@
+version: "3.9"
+
+# ── Local development stack ────────────────────────────────────────────────────
+# Bao gồm app + Redis để test cache mà không cần AWS.
+# Dùng MySQL local đã chạy sẵn trên máy (host.docker.internal).
+#
+# Chạy:  docker compose up --build
+# Dừng:  docker compose down
+
+services:
+
+  # ── Redis (Valkey-compatible) ─────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: shop_redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Flask app ─────────────────────────────────────────────────────────────
+  app:
+    build: .
+    container_name: shop_app
+    ports:
+      - "5000:5000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      # ── Local dev mode (bypass Secrets Manager) ──────────────────────────
+      LOCAL_DEV: "true"
+
+      # ── MySQL — trỏ về MySQL đang chạy trên máy host ─────────────────────
+      DB_HOST: host.docker.internal   # Linux: thay bằng 172.17.0.1 nếu cần
+      DB_PORT: "3306"
+      DB_NAME: shopdb
+      DB_USER: root
+      DB_PASSWORD: ""                 # điền password của bạn ở đây
+
+      # ── Cache ─────────────────────────────────────────────────────────────
+      CACHE_ENABLED: "true"
+      REDIS_HOST: redis               # tên service trong compose network
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      REDIS_PASSWORD: ""
+      REDIS_SSL: "false"
+      CACHE_TTL: "300"
+
+    # Hoặc dùng --env-file thay cho environment block ở trên:
+    # env_file: .env

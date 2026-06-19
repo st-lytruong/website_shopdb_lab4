@@ -1,68 +1,48 @@
 #!/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# EC2 User Data script
-# Runs once on instance launch inside the Auto Scaling Group.
-# Installs dependencies, pulls the app, and starts Gunicorn via systemd.
+# EC2 User Data — Auto Scaling Group
+# Pull Docker image từ Docker Hub và chạy container.
+# Không cần cài Python, pip hay git — chỉ cần Docker.
 # ─────────────────────────────────────────────────────────────────────────────
-
 set -euxo pipefail
 
-# ── 1. System packages ────────────────────────────────────────────────────────
+# ══ Cấu hình — chỉnh sửa 3 dòng này ═════════════════════════════════════════
+DOCKER_IMAGE="your-dockerhub-username/shop-analytics:latest"
+SECRET_NAME="rds/mysql/credentials"
+AWS_REGION="us-east-1"
+
+# ElastiCache Valkey primary endpoint (không có cổng)
+REDIS_HOST="your-elasticache-endpoint.cache.amazonaws.com"
+REDIS_PORT="6379"
+REDIS_SSL="true"          # ElastiCache thường bật in-transit encryption
+CACHE_TTL="300"
+# ═════════════════════════════════════════════════════════════════════════════
+
+# ── 1. Cài Docker ─────────────────────────────────────────────────────────────
 dnf update -y
-dnf install -y python3 python3-pip git
+dnf install -y docker
+systemctl enable --now docker
 
-# ── 2. App directory ──────────────────────────────────────────────────────────
-APP_DIR="/opt/shop-analytics"
-mkdir -p "$APP_DIR"
+# ── 2. Pull image ─────────────────────────────────────────────────────────────
+docker pull "$DOCKER_IMAGE"
 
-# Option A: copy from S3 (recommended for production)
-# aws s3 cp s3://<your-bucket>/shop-analytics.zip /tmp/app.zip
-# unzip -o /tmp/app.zip -d "$APP_DIR"
+# ── 3. Dừng container cũ nếu có (rolling update) ─────────────────────────────
+docker stop shop-analytics 2>/dev/null || true
+docker rm   shop-analytics 2>/dev/null || true
 
-# Option B: clone from Git
-# git clone https://github.com/<your-org>/shop-analytics.git "$APP_DIR"
+# ── 4. Chạy container ─────────────────────────────────────────────────────────
+# Không truyền LOCAL_DEV → app tự dùng Secrets Manager để lấy DB credentials
+docker run -d \
+  --name shop-analytics \
+  --restart always \
+  -p 5000:5000 \
+  -e SECRET_NAME="$SECRET_NAME" \
+  -e AWS_REGION="$AWS_REGION" \
+  -e CACHE_ENABLED="true" \
+  -e REDIS_HOST="$REDIS_HOST" \
+  -e REDIS_PORT="$REDIS_PORT" \
+  -e REDIS_SSL="$REDIS_SSL" \
+  -e CACHE_TTL="$CACHE_TTL" \
+  "$DOCKER_IMAGE"
 
-# For the lab: copy files already present on the instance (e.g., via AMI)
-cp -r /home/ec2-user/shop-analytics/. "$APP_DIR/" 2>/dev/null || true
-
-# ── 3. Python dependencies ────────────────────────────────────────────────────
-pip3 install -r "$APP_DIR/requirements.txt"
-
-# ── 4. Environment variables ──────────────────────────────────────────────────
-# SECRET_NAME  : name/ARN of the Secrets Manager secret that holds DB creds
-# AWS_REGION   : region where the secret and RDS instance live
-cat > /etc/shop-analytics.env <<'EOF'
-SECRET_NAME=rds/mysql/credentials
-AWS_REGION=us-east-1
-EOF
-
-# ── 5. Systemd service ────────────────────────────────────────────────────────
-cat > /etc/systemd/system/shop-analytics.service <<'EOF'
-[Unit]
-Description=Shop Analytics Flask App (Gunicorn)
-After=network.target
-
-[Service]
-User=ec2-user
-WorkingDirectory=/opt/shop-analytics
-EnvironmentFile=/etc/shop-analytics.env
-ExecStart=/usr/local/bin/gunicorn \
-    --workers 2 \
-    --bind 0.0.0.0:5000 \
-    --access-logfile /var/log/shop-analytics/access.log \
-    --error-logfile  /var/log/shop-analytics/error.log \
-    wsgi:app
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-mkdir -p /var/log/shop-analytics
-chown ec2-user:ec2-user /var/log/shop-analytics
-
-# ── 6. Start & enable ─────────────────────────────────────────────────────────
-systemctl daemon-reload
-systemctl enable shop-analytics
-systemctl start  shop-analytics
+echo "✅ shop-analytics container started"

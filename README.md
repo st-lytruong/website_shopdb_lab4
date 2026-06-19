@@ -1,91 +1,122 @@
 # Shop Analytics Dashboard
 
-Flask web app cho lab AWS: **EC2 Auto Scaling Group + RDS MySQL + Secrets Manager**.
+Flask web app cho lab AWS: **EC2 Auto Scaling Group + RDS MySQL + ElastiCache Valkey**.  
+Đóng gói bằng Docker — build local, push Docker Hub, EC2 chỉ cần pull & run.
+
+---
 
 ## Cấu trúc project
 
 ```
 shop-analytics/
-├── app.py                   # Flask app chính
+├── app.py                   # Flask app — cache-aside với Redis/Valkey
 ├── wsgi.py                  # Entry-point cho Gunicorn
 ├── requirements.txt
-├── user_data.sh             # EC2 User Data (chạy lúc khởi động instance)
-├── secrets_manager_setup.sh # Tạo secret trên Secrets Manager (chạy 1 lần)
-├── templates/
-│   └── index.html           # Dashboard UI
+├── Dockerfile               # Multi-stage build (builder → runtime)
+├── .dockerignore
+├── docker-compose.yml       # Stack local: app + Redis
+├── user_data.sh             # EC2 User Data — pull image & run container
+├── secrets_manager_setup.sh # Tạo secret Secrets Manager (chạy 1 lần)
+├── templates/index.html     # Dashboard — HIT/MISS badge + timing
 └── static/
     ├── css/style.css
     └── js/main.js
 ```
 
+---
+
 ## Luồng hoạt động
 
 ```
-Browser → ALB → EC2 (Auto Scaling Group) → Secrets Manager → RDS MySQL
+Browser → ALB → EC2 (Docker container, ASG)
+                    ↓ cache HIT            ↓ cache MISS
+             ElastiCache Valkey      →    RDS MySQL
+                                          ↓ write-back to cache
 ```
 
-1. EC2 instance khởi động, `user_data.sh` cài đặt và chạy Gunicorn.
-2. Mỗi request vào `/`, Flask gọi **Secrets Manager** để lấy DB credentials.
-3. Kết nối **RDS MySQL**, chạy 4 câu query analytics.
-4. Render kết quả ra dashboard HTML.
-5. `/health` trả về `200 OK` — dùng cho **ALB Health Check**.
+- Request 1 (cache MISS) → query RDS → lưu vào Valkey → trả về  
+- Request 2+ (cache HIT) → đọc thẳng từ Valkey (~1 ms)  
+- TTL hết hoặc bấm **Flush Cache** → cycle lặp lại
 
 ---
 
-## Hướng dẫn triển khai
+## Workflow: Build → Push → Deploy
 
-### Bước 1 — Tạo RDS MySQL
-- Engine: MySQL 8.x
-- DB name: `shop`
-- Chú ý ghi lại **endpoint**, **username**, **password**
+### Bước 1 — Build & test local
 
-### Bước 2 — Tạo Secrets Manager secret
 ```bash
-# Sửa biến trong file rồi chạy:
-chmod +x secrets_manager_setup.sh
-./secrets_manager_setup.sh
+# Build image
+docker build -t your-dockerhub-username/shop-analytics:latest .
+
+# Test với compose (app + Redis, kết nối MySQL local)
+# Điền DB_PASSWORD vào docker-compose.yml trước
+docker compose up --build
+# Mở http://localhost:5000
 ```
-Secret name mặc định: `rds/mysql/credentials`
 
-### Bước 3 — IAM Role cho EC2
-Tạo IAM Role với policy (script in ra sau bước 2), attach vào Instance Profile.
+### Bước 2 — Push lên Docker Hub
 
-### Bước 4 — Launch Template / Auto Scaling Group
-- AMI: Amazon Linux 2023
-- User Data: dán nội dung `user_data.sh`
-- Security Group: cho phép inbound TCP 5000 từ ALB
-- Instance Profile: role tạo ở bước 3
+```bash
+docker login
+docker push your-dockerhub-username/shop-analytics:latest
+```
 
-### Bước 5 — Application Load Balancer
-- Target Group: port **5000**, protocol HTTP
-- Health Check path: `/health`
+### Bước 3 — Chuẩn bị AWS
 
-### Bước 6 — Truy cập
-Mở DNS của ALB trên trình duyệt → xem dashboard.
+**3a. Tạo Secrets Manager secret** (chạy 1 lần):
+```bash
+chmod +x secrets_manager_setup.sh
+./secrets_manager_setup.sh   # điền DB_HOST, DB_USER, DB_PASS thật vào trước
+```
+
+**3b. IAM Role cho EC2** — cần 2 policy:
+```json
+{
+  "Action": ["secretsmanager:GetSecretValue"],
+  "Resource": "arn:aws:secretsmanager:<region>:*:secret:rds/mysql/credentials-*"
+}
+```
+
+**3c. Security Groups:**
+| Resource | Inbound |
+|---|---|
+| EC2 | TCP 5000 from ALB SG |
+| RDS | TCP 3306 from EC2 SG |
+| ElastiCache | TCP 6379 from EC2 SG |
+
+### Bước 4 — Launch Template
+
+- AMI: **Amazon Linux 2023**
+- Instance Profile: role tạo ở bước 3b
+- User Data: dán nội dung `user_data.sh` (sửa 3 biến ở đầu file)
+
+### Bước 5 — ALB Health Check
+
+- Path: `/health`
+- Port: `5000`
+- Protocol: HTTP
 
 ---
 
-## Biến môi trường (đặt trong `/etc/shop-analytics.env`)
+## Biến môi trường (truyền qua `docker run -e` hoặc `--env-file`)
 
 | Biến | Mô tả | Mặc định |
 |------|-------|---------|
+| `LOCAL_DEV` | `true` → đọc DB creds từ env thay vì Secrets Manager | `false` |
 | `SECRET_NAME` | Tên secret trong Secrets Manager | `rds/mysql/credentials` |
-| `AWS_REGION`  | Region AWS | `us-east-1` |
+| `AWS_REGION` | Region AWS | `us-east-1` |
+| `DB_HOST` | MySQL host (chỉ dùng khi `LOCAL_DEV=true`) | — |
+| `DB_PORT` | MySQL port | `3306` |
+| `DB_NAME` | Database name | — |
+| `DB_USER` | MySQL user | — |
+| `DB_PASSWORD` | MySQL password | — |
+| `CACHE_ENABLED` | Bật/tắt cache | `true` |
+| `REDIS_HOST` | Redis/Valkey host | `127.0.0.1` |
+| `REDIS_PORT` | Redis port | `6379` |
+| `REDIS_PASSWORD` | Redis password (để trống nếu không có) | — |
+| `REDIS_SSL` | Bật TLS (dùng khi kết nối ElastiCache AWS) | `false` |
+| `CACHE_TTL` | Thời gian cache tồn tại (giây) | `300` |
 
----
-
-## Chạy local (để test)
-
-```bash
-pip install -r requirements.txt
-
-# Giả lập secret bằng biến môi trường nếu không có AWS creds:
-# Sửa hàm get_secret() trong app.py để đọc từ env thay vì Secrets Manager
-
-export SECRET_NAME=rds/mysql/credentials
-export AWS_REGION=us-east-1
-python app.py
-```
 
 
 ## Basic CI/CD 
